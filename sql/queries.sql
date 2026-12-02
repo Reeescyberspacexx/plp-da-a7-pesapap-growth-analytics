@@ -1,4 +1,4 @@
--- [validation] Check transactions occurring before user signup_date
+-- [validation] Count transactions occurring before the user's signup_date
 SELECT
     COUNT(*) AS total_txns,
     SUM(CASE WHEN t.txn_date < u.signup_date THEN 1 ELSE 0 END) AS pre_signup_txns,
@@ -6,128 +6,144 @@ SELECT
 FROM transactions t
 JOIN users u ON t.user_id = u.user_id;
 
--- [a] Platform valid transactions, active users, total TPV, and average transaction value (ATV)
-SELECT
-    COUNT(t.txn_id) AS valid_txns,
-    COUNT(DISTINCT t.user_id) AS active_users,
-    ROUND(SUM(t.amount), 2) AS total_tpv_kes,
-    ROUND(AVG(t.amount), 2) AS atv_kes
-FROM transactions t
-JOIN users u ON t.user_id = u.user_id
-WHERE t.txn_date >= u.signup_date;
-
--- [b] Transaction volume, TPV, and revenue share by product
+-- [a] Total transaction value and count by product (valid post-signup transactions)
 SELECT
     t.product,
-    COUNT(t.txn_id) AS txns,
-    ROUND(SUM(t.amount), 2) AS tpv_kes,
-    ROUND(100.0 * SUM(t.amount) / (
-        SELECT SUM(t2.amount) FROM transactions t2
-        JOIN users u2 ON t2.user_id = u2.user_id WHERE t2.txn_date >= u2.signup_date
-    ), 2) AS tpv_share_pct
+    COUNT(t.txn_id) AS txn_count,
+    ROUND(SUM(t.amount), 2) AS total_value_kes
 FROM transactions t
 JOIN users u ON t.user_id = u.user_id
 WHERE t.txn_date >= u.signup_date
 GROUP BY t.product
-ORDER BY tpv_kes DESC;
+ORDER BY total_value_kes DESC;
 
--- [c] Registered users, active users, transactions, and TPV across all counties
+-- [b] Top five counties by total transaction value
 SELECT
     u.county,
-    COUNT(DISTINCT u.user_id) AS users,
-    COUNT(DISTINCT t.user_id) AS active_users,
-    COUNT(t.txn_id) AS txns,
-    ROUND(COALESCE(SUM(t.amount), 0), 2) AS tpv_kes
-FROM users u
-LEFT JOIN transactions t ON u.user_id = t.user_id AND t.txn_date >= u.signup_date
-GROUP BY u.county
-ORDER BY tpv_kes DESC;
-
--- [d] User activation rate, TPV, and ARPU by acquisition channel
-SELECT
-    u.acquisition_channel AS channel,
-    COUNT(DISTINCT u.user_id) AS users,
-    COUNT(DISTINCT t.user_id) AS active_users,
-    ROUND(100.0 * COUNT(DISTINCT t.user_id) / COUNT(DISTINCT u.user_id), 2) AS activation_pct,
-    ROUND(COALESCE(SUM(t.amount), 0), 2) AS tpv_kes,
-    ROUND(COALESCE(SUM(t.amount), 0) / COUNT(DISTINCT u.user_id), 2) AS arpu_kes
-FROM users u
-LEFT JOIN transactions t ON u.user_id = t.user_id AND t.txn_date >= u.signup_date
-GROUP BY u.acquisition_channel
-ORDER BY tpv_kes DESC;
-
--- [e] High-volume counties with TPV > 2,000,000 KES and at least 1,400 valid transactions
-SELECT
-    u.county,
-    COUNT(t.txn_id) AS txns,
-    ROUND(SUM(t.amount), 2) AS tpv_kes
+    COUNT(t.txn_id) AS txn_count,
+    ROUND(SUM(t.amount), 2) AS total_value_kes
 FROM transactions t
 JOIN users u ON t.user_id = u.user_id
 WHERE t.txn_date >= u.signup_date
 GROUP BY u.county
-HAVING SUM(t.amount) > 2000000 AND COUNT(t.txn_id) >= 1400
-ORDER BY tpv_kes DESC;
+ORDER BY total_value_kes DESC
+LIMIT 5;
 
--- [f] Top 10 highest-spending valid users ranked with a window function
+-- [c] Monthly transaction value and running total using strftime and a window function
+SELECT
+    strftime('%Y-%m', t.txn_date) AS txn_month,
+    COUNT(t.txn_id) AS txn_count,
+    ROUND(SUM(t.amount), 2) AS monthly_value_kes,
+    ROUND(SUM(SUM(t.amount)) OVER (ORDER BY strftime('%Y-%m', t.txn_date)), 2) AS running_total_kes
+FROM transactions t
+JOIN users u ON t.user_id = u.user_id
+WHERE t.txn_date >= u.signup_date
+GROUP BY strftime('%Y-%m', t.txn_date)
+ORDER BY txn_month;
+
+-- [d] Total transaction value by acquisition channel using a JOIN
+SELECT
+    u.acquisition_channel,
+    COUNT(DISTINCT u.user_id) AS registered_users,
+    COUNT(t.txn_id) AS txn_count,
+    ROUND(SUM(t.amount), 2) AS total_value_kes
+FROM users u
+JOIN transactions t ON u.user_id = t.user_id
+WHERE t.txn_date >= u.signup_date
+GROUP BY u.acquisition_channel
+ORDER BY total_value_kes DESC;
+
+-- [e] Top ten users by total transaction value with RANK()
 SELECT
     u.user_id,
     u.county,
-    u.acquisition_channel AS channel,
-    COUNT(t.txn_id) AS txns,
-    ROUND(SUM(t.amount), 2) AS spent_kes,
-    RANK() OVER (ORDER BY SUM(t.amount) DESC) AS spend_rank
+    u.acquisition_channel,
+    COUNT(t.txn_id) AS txn_count,
+    ROUND(SUM(t.amount), 2) AS total_value_kes,
+    RANK() OVER (ORDER BY SUM(t.amount) DESC) AS user_rank
 FROM transactions t
 JOIN users u ON t.user_id = u.user_id
 WHERE t.txn_date >= u.signup_date
 GROUP BY u.user_id, u.county, u.acquisition_channel
-ORDER BY spent_kes DESC
+ORDER BY total_value_kes DESC
 LIMIT 10;
 
--- [g] Monthly TPV, MoM growth using LAG, and period completeness using CTE and CASE WHEN
-WITH monthly AS (
+-- [f] Products whose average transaction exceeds KES 1,300 using HAVING
+SELECT
+    t.product,
+    COUNT(t.txn_id) AS txn_count,
+    ROUND(AVG(t.amount), 2) AS avg_txn_value_kes
+FROM transactions t
+JOIN users u ON t.user_id = u.user_id
+WHERE t.txn_date >= u.signup_date
+GROUP BY t.product
+HAVING AVG(t.amount) > 1300
+ORDER BY avg_txn_value_kes DESC;
+
+-- [g] Number of users in each value tier (High >= KES 10,000, Medium >= KES 4,000, else Low) using CTE, CASE WHEN, and LAG
+WITH user_spend AS (
     SELECT
-        strftime('%Y-%m', t.txn_date) AS month,
-        COUNT(t.txn_id) AS txns,
-        ROUND(SUM(t.amount), 2) AS tpv_kes
+        t.user_id,
+        SUM(t.amount) AS total_spent
+    FROM transactions t
+    JOIN users u ON t.user_id = u.user_id
+    WHERE t.txn_date >= u.signup_date
+    GROUP BY t.user_id
+),
+tiered_users AS (
+    SELECT
+        user_id,
+        total_spent,
+        CASE
+            WHEN total_spent >= 10000 THEN 'High (>= KES 10,000)'
+            WHEN total_spent >= 4000 THEN 'Medium (>= KES 4,000)'
+            ELSE 'Low (< KES 4,000)'
+        END AS value_tier,
+        CASE
+            WHEN total_spent >= 10000 THEN 1
+            WHEN total_spent >= 4000 THEN 2
+            ELSE 3
+        END AS tier_order
+    FROM user_spend
+),
+tier_counts AS (
+    SELECT
+        value_tier,
+        tier_order,
+        COUNT(user_id) AS user_count,
+        ROUND(SUM(total_spent), 2) AS tier_value_kes
+    FROM tiered_users
+    GROUP BY value_tier, tier_order
+)
+SELECT
+    value_tier,
+    user_count,
+    tier_value_kes,
+    LAG(user_count) OVER (ORDER BY tier_order) AS prev_tier_users,
+    user_count - LAG(user_count) OVER (ORDER BY tier_order) AS user_diff_from_prev_tier
+FROM tier_counts
+ORDER BY tier_order;
+
+-- [h] Month-over-month change in active users (COUNT(DISTINCT user_id)) using CTE, CASE WHEN, and LAG
+WITH monthly_active AS (
+    SELECT
+        strftime('%Y-%m', t.txn_date) AS txn_month,
+        COUNT(DISTINCT t.user_id) AS active_users
     FROM transactions t
     JOIN users u ON t.user_id = u.user_id
     WHERE t.txn_date >= u.signup_date
     GROUP BY strftime('%Y-%m', t.txn_date)
 )
 SELECT
-    month,
-    txns,
-    tpv_kes,
-    LAG(tpv_kes) OVER (ORDER BY month) AS prev_tpv,
-    ROUND(100.0 * (tpv_kes - LAG(tpv_kes) OVER (ORDER BY month)) / LAG(tpv_kes) OVER (ORDER BY month), 2) AS mom_pct,
-    CASE WHEN month IN ('2026-01', '2026-06') THEN 'Partial' ELSE 'Full' END AS status
-FROM monthly
-ORDER BY month;
-
--- [h] Transaction spend tiers using CTE and CASE WHEN, comparing each tier to the prior tier via LAG
-WITH tiers AS (
-    SELECT
-        CASE
-            WHEN t.amount >= 2000 THEN 'High (>=2000)'
-            WHEN t.amount >= 750 THEN 'Medium (750-1999)'
-            ELSE 'Low (<750)'
-        END AS tier,
-        CASE WHEN t.amount >= 2000 THEN 1 WHEN t.amount >= 750 THEN 2 ELSE 3 END AS ord,
-        t.amount
-    FROM transactions t
-    JOIN users u ON t.user_id = u.user_id
-    WHERE t.txn_date >= u.signup_date
-),
-agg AS (
-    SELECT tier, ord, COUNT(*) AS txns, ROUND(SUM(amount), 2) AS tpv_kes
-    FROM tiers
-    GROUP BY tier, ord
-)
-SELECT
-    tier,
-    txns,
-    tpv_kes,
-    LAG(tpv_kes) OVER (ORDER BY ord) AS prev_tier_tpv,
-    ROUND(tpv_kes - LAG(tpv_kes) OVER (ORDER BY ord), 2) AS diff_kes
-FROM agg
-ORDER BY ord;
+    txn_month,
+    active_users,
+    LAG(active_users) OVER (ORDER BY txn_month) AS prev_month_active_users,
+    active_users - LAG(active_users) OVER (ORDER BY txn_month) AS mom_user_change,
+    ROUND(100.0 * (active_users - LAG(active_users) OVER (ORDER BY txn_month))
+          / LAG(active_users) OVER (ORDER BY txn_month), 2) AS mom_user_growth_pct,
+    CASE
+        WHEN txn_month IN ('2026-01', '2026-06') THEN 'Partial Month'
+        ELSE 'Full Month'
+    END AS period_status
+FROM monthly_active
+ORDER BY txn_month;
